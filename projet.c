@@ -10,6 +10,11 @@ typedef struct {
   int stock;
 } Produit;
 
+typedef struct {
+  Produit *produit;
+  int quantite;
+} ArticlePanier;
+
 typedef struct Commande {
   int id;
   char adresse[100];
@@ -35,13 +40,22 @@ typedef struct HistoriqueLivraison {
 typedef struct {
   int nb_livraisons;
   float chiffre_affaires;
+  int consecutive_p1;
 } StatsAdmin;
 
-int getProductAmount(char filename[]);
-void readFile(Produit *prod, int productamount, char filename[]);
-void sauvegarderStocks(const char *filename, const Produit prodlist[],
+int getProductAmount(const char *filename);
+Produit *readFile(const char *filename, int *productamount);
+void sauvegarderStocks(const char *filename, const Produit *prodlist,
                        int prodamount);
-void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
+int recupererProchainIdCommande(const char *counter_file);
+void sauvegarderProchainIdCommande(const char *counter_file, int next_id);
+
+void ajouterHistoriqueLivraison(HistoriqueLivraison **head,
+                                const Commande *cmd);
+void sauvegarderHistoriqueLivraison(const HistoriqueLivraison *head);
+void libererHistoriqueLivraison(HistoriqueLivraison *head);
+
+void interfaceClient(Produit *prodlist, int prodamount, int max_categories,
                      int max_items, FileAttenteCommande *q_prio1,
                      FileAttenteCommande *q_prio2, int *next_order_id);
 void interfaceAdmin(FileAttenteCommande *q_prio1, FileAttenteCommande *q_prio2,
@@ -52,67 +66,80 @@ void afficherStatistiques(const StatsAdmin *stats,
 void traiterLivraison(FileAttenteCommande *q_prio1,
                       FileAttenteCommande *q_prio2, StatsAdmin *stats,
                       HistoriqueLivraison **historique);
-void ajouterHistoriqueLivraison(HistoriqueLivraison **head,
-                                const Commande *cmd);
-void sauvegarderHistoriqueLivraison(const HistoriqueLivraison *head);
-void libererHistoriqueLivraison(HistoriqueLivraison *head);
+void afficherProchaineLivraison(const FileAttenteCommande *q_prio1,
+                                const FileAttenteCommande *q_prio2,
+                                int consecutive_p1);
+
 void enqueue(FileAttenteCommande *queue, int id, const char *adresse,
              float total, int priorite);
 Commande *dequeue(FileAttenteCommande *queue);
-void flush_stdin_line();
 
-int main() {
-  char filename[50] = "items.csv";
-  int prodamount = getProductAmount(filename);
-  Produit prodlist[prodamount];
-  readFile(prodlist, prodamount, filename);
+void flush_stdin_line(void);
+int lireLigne(char *buf, size_t size, int *eof_reached);
+int lireEntierStrict(const char *prompt, int *out_val, int *eof_reached);
+void trimFinLigne(char *s);
+int estLigneVide(const char *s);
+
+static int estEspace(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+         c == '\v' || c == '\f';
+}
+
+int main(void) {
+  const char *filename = "items.csv";
+  const char *counter_file = "order_id.txt";
+  int prodamount = 0;
+  Produit *prodlist = readFile(filename, &prodamount);
 
   FileAttenteCommande commandes_prio1 = {NULL, NULL};
   FileAttenteCommande commandes_prio2 = {NULL, NULL};
   HistoriqueLivraison *historique_livraisons = NULL;
-  StatsAdmin stats = {0, 0.0f};
-  int next_order_id = 1;
+  StatsAdmin stats = {0, 0.0f, 0};
+  int next_order_id = recupererProchainIdCommande(counter_file);
 
-  int selection;
+  int selection = 0;
   int quit = 0;
+  int eof_reached = 0;
   const int max_categories = 50;
   const int max_items = 50;
 
-  while (!quit) {
-    printf("Bienvenue sur l'interface de gestion de e-commerce!\n"
+  while (!quit && !eof_reached) {
+    printf("\nBienvenue sur l'interface de gestion de e-commerce!\n"
            " 1. Mode client\n"
            " 2. Mode administrateur\n"
-           " 3. Quitter.\n\n"
-           "Selection (1-3): ");
-    if (scanf("%d", &selection) != 1) {
-      flush_stdin_line();
+           " 3. Quitter.\n\n");
+
+    if (!lireEntierStrict("Selection (1-3): ", &selection, &eof_reached)) {
+      if (eof_reached) {
+        printf("\nFin de saisie detectee. Fermeture sans sauvegarde...\n");
+        break;
+      }
       printf("\nSelection invalide, veuillez recommencer la saisie.\n");
       continue;
     }
-    flush_stdin_line();
 
     switch (selection) {
     case 1:
-      printf("Option 1\n");
       interfaceClient(prodlist, prodamount, max_categories, max_items,
                       &commandes_prio1, &commandes_prio2, &next_order_id);
       break;
     case 2:
-      printf("Option 2\n");
       interfaceAdmin(&commandes_prio1, &commandes_prio2, &stats,
                      &historique_livraisons);
       break;
     case 3:
       printf("Programme termine!\n");
-      quit++;
+      quit = 1;
       break;
     default:
       printf("\nSelection invalide, veuillez recommencer la saisie.\n");
     }
   }
 
+  /* Sauvegarde uniquement en fin d'execution (perte intentionnelle sur Ctrl+C) */
   sauvegarderHistoriqueLivraison(historique_livraisons);
   sauvegarderStocks(filename, prodlist, prodamount);
+  sauvegarderProchainIdCommande(counter_file, next_order_id);
 
   Commande *cmd;
   while ((cmd = dequeue(&commandes_prio1)) != NULL) {
@@ -122,26 +149,141 @@ int main() {
     free(cmd);
   }
   libererHistoriqueLivraison(historique_livraisons);
+  free(prodlist);
 
   return 0;
 }
 
-void sauvegarderStocks(const char *filename, const Produit prodlist[],
-                       int prodamount) {
-  FILE *file = fopen(filename, "w");
-  if (file == NULL) {
-    printf("Echec de la mise a jour du fichier de stock %s.\n", filename);
+int estLigneVide(const char *s) {
+  if (s == NULL) {
+    return 1;
+  }
+  for (size_t i = 0; s[i] != '\0'; i++) {
+    if (!estEspace(s[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+void trimFinLigne(char *s) {
+  if (s == NULL) {
     return;
   }
+  size_t len = strlen(s);
+  while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) {
+    s[--len] = '\0';
+  }
+}
 
-  fprintf(file, "categorie,nom,prix,stock\n");
-  for (int i = 0; i < prodamount; i++) {
-    fprintf(file, "%s,%s,%.2f,%d\n", prodlist[i].categorie, prodlist[i].nom,
-            prodlist[i].prix, prodlist[i].stock);
+void flush_stdin_line(void) {
+  int ch;
+  while ((ch = getchar()) != '\n' && ch != EOF) {
+    /* discard */
+  }
+}
+
+int lireLigne(char *buf, size_t size, int *eof_reached) {
+  if (eof_reached) {
+    *eof_reached = 0;
+  }
+  if (buf == NULL || size == 0) {
+    return 0;
   }
 
-  fclose(file);
-  printf("Stocks mis a jour dans %s.\n", filename);
+  if (fgets(buf, (int)size, stdin) == NULL) {
+    if (feof(stdin) && eof_reached) {
+      *eof_reached = 1;
+    }
+    buf[0] = '\0';
+    return 0;
+  }
+
+  size_t len = strlen(buf);
+  if (len > 0 && buf[len - 1] == '\n') {
+    buf[len - 1] = '\0';
+  } else {
+    flush_stdin_line();
+  }
+  return 1;
+}
+
+int lireEntierStrict(const char *prompt, int *out_val, int *eof_reached) {
+  char ligne[128];
+  if (prompt) {
+    printf("%s", prompt);
+    fflush(stdout);
+  }
+  if (!lireLigne(ligne, sizeof(ligne), eof_reached)) {
+    return 0;
+  }
+
+  const char *p = ligne;
+  while (*p && estEspace(*p)) {
+    p++;
+  }
+  if (*p == '\0') {
+    return 0;
+  }
+
+  const char *digits = p;
+  if (*digits == '+' || *digits == '-') {
+    digits++;
+  }
+  if (*digits == '\0') {
+    return 0;
+  }
+
+  int nb_chiffres = 0;
+  for (const char *c = digits; *c != '\0'; c++) {
+    if (estEspace(*c)) {
+      for (const char *tail = c; *tail != '\0'; tail++) {
+        if (!estEspace(*tail)) {
+          return 0;
+        }
+      }
+      break;
+    }
+    if (*c < '0' || *c > '9') {
+      return 0;
+    }
+    nb_chiffres++;
+    if (nb_chiffres > 9) {
+      return 0;
+    }
+  }
+
+  char *endptr = NULL;
+  long val = strtol(p, &endptr, 10);
+  if (endptr == p || (long)(int)val != val) {
+    return 0;
+  }
+
+  *out_val = (int)val;
+  return 1;
+}
+
+int recupererProchainIdCommande(const char *counter_file) {
+  FILE *f = fopen(counter_file, "r");
+  if (f == NULL) {
+    return 1;
+  }
+  int next_id = 1;
+  if (fscanf(f, "%d", &next_id) != 1 || next_id < 1) {
+    next_id = 1;
+  }
+  fclose(f);
+  return next_id;
+}
+
+void sauvegarderProchainIdCommande(const char *counter_file, int next_id) {
+  FILE *f = fopen(counter_file, "w");
+  if (f == NULL) {
+    printf("Echec de la sauvegarde du compteur d'ID dans %s.\n", counter_file);
+    return;
+  }
+  fprintf(f, "%d\n", next_id);
+  fclose(f);
 }
 
 void ajouterHistoriqueLivraison(HistoriqueLivraison **head,
@@ -204,8 +346,8 @@ void sauvegarderHistoriqueLivraison(const HistoriqueLivraison *head) {
 
   const HistoriqueLivraison *cur = head;
   while (cur != NULL) {
-    fprintf(file, "ID: %d | Adresse: %s | Total: %.2f\n", cur->id, cur->adresse,
-            cur->total);
+    fprintf(file, "[%s] ID: %d | Priorite: %d | Adresse: %s | Total: %.2f\n",
+            cur->horodatage, cur->id, cur->priorite, cur->adresse, cur->total);
     cur = cur->next;
   }
 
@@ -221,15 +363,32 @@ void libererHistoriqueLivraison(HistoriqueLivraison *head) {
   }
 }
 
+void sauvegarderStocks(const char *filename, const Produit *prodlist,
+                       int prodamount) {
+  FILE *file = fopen(filename, "w");
+  if (file == NULL) {
+    printf("Echec de la mise a jour du fichier de stock %s.\n", filename);
+    return;
+  }
+
+  for (int i = 0; i < prodamount; i++) {
+    fprintf(file, "%s,%s,%.2f,%d\n", prodlist[i].categorie, prodlist[i].nom,
+            prodlist[i].prix, prodlist[i].stock);
+  }
+
+  fclose(file);
+  printf("Stocks mis a jour dans %s.\n", filename);
+}
+
 void afficherStatistiques(const StatsAdmin *stats,
                           const FileAttenteCommande *q_prio1,
                           const FileAttenteCommande *q_prio2) {
   int attente_p1 = 0;
   int attente_p2 = 0;
-  for (Commande *cur = q_prio1->head; cur != NULL; cur = cur->next) {
+  for (const Commande *cur = q_prio1->head; cur != NULL; cur = cur->next) {
     attente_p1++;
   }
-  for (Commande *cur = q_prio2->head; cur != NULL; cur = cur->next) {
+  for (const Commande *cur = q_prio2->head; cur != NULL; cur = cur->next) {
     attente_p2++;
   }
 
@@ -239,18 +398,33 @@ void afficherStatistiques(const StatsAdmin *stats,
          stats->chiffre_affaires);
   printf(" Commandes en attente (prio 1 / 2)    : %d / %d\n", attente_p1,
          attente_p2);
+  printf(" P1 consecutives servies              : %d\n", stats->consecutive_p1);
+}
+
+static Commande *choisirProchaineCommande(FileAttenteCommande *q_prio1,
+                                          FileAttenteCommande *q_prio2,
+                                          StatsAdmin *stats) {
+  int has_p1 = (q_prio1 != NULL && q_prio1->head != NULL);
+  int has_p2 = (q_prio2 != NULL && q_prio2->head != NULL);
+
+  if (!has_p1 && !has_p2) {
+    return NULL;
+  }
+
+  if (has_p1 && (!has_p2 || stats->consecutive_p1 < 2)) {
+    stats->consecutive_p1++;
+    return dequeue(q_prio1);
+  }
+
+  stats->consecutive_p1 = 0;
+  return dequeue(q_prio2);
 }
 
 void traiterLivraison(FileAttenteCommande *q_prio1,
                       FileAttenteCommande *q_prio2, StatsAdmin *stats,
                       HistoriqueLivraison **historique) {
-  Commande *cmd = NULL;
-
-  if (q_prio1->head != NULL) {
-    cmd = dequeue(q_prio1);
-  } else if (q_prio2->head != NULL) {
-    cmd = dequeue(q_prio2);
-  } else {
+  Commande *cmd = choisirProchaineCommande(q_prio1, q_prio2, stats);
+  if (cmd == NULL) {
     printf("\nAucune commande en attente de livraison.\n");
     return;
   }
@@ -271,12 +445,15 @@ void traiterLivraison(FileAttenteCommande *q_prio1,
 }
 
 void afficherProchaineLivraison(const FileAttenteCommande *q_prio1,
-                                const FileAttenteCommande *q_prio2) {
+                                const FileAttenteCommande *q_prio2,
+                                int consecutive_p1) {
+  int has_p1 = (q_prio1 != NULL && q_prio1->head != NULL);
+  int has_p2 = (q_prio2 != NULL && q_prio2->head != NULL);
   const Commande *prochaine = NULL;
 
-  if (q_prio1 != NULL && q_prio1->head != NULL) {
+  if (has_p1 && (!has_p2 || consecutive_p1 < 2)) {
     prochaine = q_prio1->head;
-  } else if (q_prio2 != NULL && q_prio2->head != NULL) {
+  } else if (has_p2) {
     prochaine = q_prio2->head;
   }
 
@@ -291,23 +468,24 @@ void afficherProchaineLivraison(const FileAttenteCommande *q_prio1,
 
 void interfaceAdmin(FileAttenteCommande *q_prio1, FileAttenteCommande *q_prio2,
                     StatsAdmin *stats, HistoriqueLivraison **historique) {
-  int selection;
+  int selection = 0;
   int retour = 0;
+  int eof_reached = 0;
 
-  while (!retour) {
+  while (!retour && !eof_reached) {
     printf("\n=====INTERFACE ADMINISTRATEUR=====\n");
-    afficherProchaineLivraison(q_prio1, q_prio2);
-    printf(" 1. Traiter la prochaine livraison (par priorite)\n"
+    afficherProchaineLivraison(q_prio1, q_prio2, stats->consecutive_p1);
+    printf(" 1. Traiter la prochaine livraison (regle 2 P1 / 1 P2)\n"
            " 2. Consulter les statistiques\n"
-           " 3. Retour au menu principal\n\n"
-           "Selection (1-3): ");
+           " 3. Retour au menu principal\n\n");
 
-    if (scanf("%d", &selection) != 1) {
-      flush_stdin_line();
+    if (!lireEntierStrict("Selection (1-3): ", &selection, &eof_reached)) {
+      if (eof_reached) {
+        return;
+      }
       printf("\nSelection invalide, veuillez recommencer la saisie.\n");
       continue;
     }
-    flush_stdin_line();
 
     switch (selection) {
     case 1:
@@ -367,67 +545,102 @@ Commande *dequeue(FileAttenteCommande *queue) {
   return retiree;
 }
 
-void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
+static int quantiteDansPanier(const ArticlePanier *panier, int nb_articles,
+                              const Produit *prod) {
+  for (int i = 0; i < nb_articles; i++) {
+    if (panier[i].produit == prod) {
+      return panier[i].quantite;
+    }
+  }
+  return 0;
+}
+
+static float totalPanier(const ArticlePanier *panier, int nb_articles) {
+  float total = 0.0f;
+  for (int i = 0; i < nb_articles; i++) {
+    if (panier[i].produit != NULL && panier[i].quantite > 0) {
+      total += (float)panier[i].quantite * panier[i].produit->prix;
+    }
+  }
+  return total;
+}
+
+static int ajouterAuPanier(ArticlePanier *panier, int *nb_articles,
+                          int max_items, Produit *prod, int quantite) {
+  for (int i = 0; i < *nb_articles; i++) {
+    if (panier[i].produit == prod) {
+      panier[i].quantite += quantite;
+      return 1;
+    }
+  }
+  if (*nb_articles >= max_items) {
+    return 0;
+  }
+  panier[*nb_articles].produit = prod;
+  panier[*nb_articles].quantite = quantite;
+  (*nb_articles)++;
+  return 1;
+}
+
+void interfaceClient(Produit *prodlist, int prodamount, int max_categories,
                      int max_items, FileAttenteCommande *q_prio1,
                      FileAttenteCommande *q_prio2, int *next_order_id) {
-  int nb_categories = 0;
-  char (*categories[max_categories])[50];
-
-  for (int i = 0; i < max_categories; i++) {
-    categories[i] = NULL;
+  if (prodlist == NULL || prodamount <= 0) {
+    printf("\nAucun produit disponible dans le catalogue.\n");
+    return;
   }
 
+  char (*categories)[50] = calloc((size_t)max_categories, sizeof(*categories));
+  ArticlePanier *panier = calloc((size_t)max_items, sizeof(*panier));
+  if (categories == NULL || panier == NULL) {
+    printf("Erreur d'allocation memoire.\n");
+    free(categories);
+    free(panier);
+    return;
+  }
+
+  int nb_categories = 0;
   for (int i = 0; i < prodamount; i++) {
-    int existing_categorie = 0;
+    int existe = 0;
     for (int j = 0; j < nb_categories; j++) {
-      if (strcmp(prodlist[i].categorie, *categories[j]) == 0) {
-        existing_categorie = 1;
+      if (strcmp(prodlist[i].categorie, categories[j]) == 0) {
+        existe = 1;
         break;
       }
     }
-
-    if (!existing_categorie) {
+    if (!existe) {
       if (nb_categories >= max_categories) {
         break;
       }
-
-      categories[nb_categories] = malloc(sizeof(*categories[nb_categories]));
-      strcpy(*categories[nb_categories], prodlist[i].categorie);
+      strncpy(categories[nb_categories], prodlist[i].categorie, 49);
+      categories[nb_categories][49] = '\0';
       nb_categories++;
     }
   }
 
-  int quantites_panier[prodamount];
-  for (int i = 0; i < prodamount; i++) {
-    quantites_panier[i] = 0;
-  }
-
-  int nb_articles_distincts = 0;
-  printf("\n=====INTERFACE CLIENT=====\n");
-
-  int cat_selection;
-  char prod_selection[50];
-  int retour_categories = 0;
+  int nb_articles_panier = 0;
+  int eof_reached = 0;
   int valider_commande = 0;
 
-  while (!valider_commande) {
-    retour_categories = 0;
+  printf("\n=====INTERFACE CLIENT=====\n");
 
+  while (!valider_commande && !eof_reached) {
+    int cat_selection = -1;
     while (1) {
-      printf("\nCATEGORIES\n");
+      printf("\nCATEGORIES (Total panier actuel: %.2f)\n",
+             totalPanier(panier, nb_articles_panier));
       for (int i = 0; i < nb_categories; i++) {
-        printf(" %d. %s\n", i + 1, *categories[i]);
+        printf(" %d. %s\n", i + 1, categories[i]);
       }
       printf(" 0. Valider la commande / Quitter\n");
 
-      printf("\nSelection: ");
-      if (scanf("%d", &cat_selection) != 1) {
-        flush_stdin_line();
+      if (!lireEntierStrict("\nSelection: ", &cat_selection, &eof_reached)) {
+        if (eof_reached) {
+          break;
+        }
         printf("\nSelection invalide, veuillez recommencer la saisie.\n");
         continue;
       }
-      flush_stdin_line();
-
       if (cat_selection == 0) {
         valider_commande = 1;
         break;
@@ -439,35 +652,41 @@ void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
       break;
     }
 
-    if (valider_commande) {
+    if (valider_commande || eof_reached) {
       break;
     }
 
     cat_selection--;
+    int retour_categories = 0;
 
-    while (!retour_categories && !valider_commande) {
-      printf("\nPRODUITS (%s)\n", *categories[cat_selection]);
+    while (!retour_categories && !valider_commande && !eof_reached) {
+      printf("\nPRODUITS (%s) - Total panier: %.2f\n", categories[cat_selection],
+             totalPanier(panier, nb_articles_panier));
       for (int i = 0; i < prodamount; i++) {
-        if (strcmp(prodlist[i].categorie, *categories[cat_selection]) == 0) {
+        if (strcmp(prodlist[i].categorie, categories[cat_selection]) == 0) {
+          int qte_panier =
+              quantiteDansPanier(panier, nb_articles_panier, &prodlist[i]);
           printf(" Nom: %s - Prix: %.2f - Panier: %d", prodlist[i].nom,
-                 prodlist[i].prix, quantites_panier[i]);
+                 prodlist[i].prix, qte_panier);
           if (prodlist[i].stock == -1) {
             printf(" - Stock: illimite\n");
           } else {
-            printf(" - Stock: %d\n", prodlist[i].stock - quantites_panier[i]);
+            printf(" - Stock: %d\n", prodlist[i].stock - qte_panier);
           }
         }
       }
       printf(" Tapez 'retour' pour revenir aux categories ou 'valider' pour "
              "valider la commande.\n");
 
+      char prod_selection[128];
       printf("\nSelection: ");
-      if (scanf("%49s", prod_selection) != 1) {
-        flush_stdin_line();
+      if (!lireLigne(prod_selection, sizeof(prod_selection), &eof_reached)) {
+        if (eof_reached) {
+          break;
+        }
         printf("\nSelection invalide, veuillez recommencer la saisie.\n");
         continue;
       }
-      flush_stdin_line();
 
       if (strcmp(prod_selection, "retour") == 0) {
         retour_categories = 1;
@@ -481,7 +700,7 @@ void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
       int selected_prod = -1;
       for (int i = 0; i < prodamount; i++) {
         if (strcmp(prod_selection, prodlist[i].nom) == 0 &&
-            strcmp(prodlist[i].categorie, *categories[cat_selection]) == 0) {
+            strcmp(prodlist[i].categorie, categories[cat_selection]) == 0) {
           selected_prod = i;
           break;
         }
@@ -492,79 +711,71 @@ void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
         continue;
       }
 
+      int qte_actuelle = quantiteDansPanier(panier, nb_articles_panier,
+                                            &prodlist[selected_prod]);
       if (prodlist[selected_prod].stock == 0) {
-        printf(
-            "\nCe produit est actuellement indisponible (rupture de stock).\n"
-            "Veuillez reselectionner un produit:\n");
+        printf("\nCe produit est actuellement indisponible (rupture de stock).\n");
         continue;
       }
 
-      int max_ajoutable =
-          prodlist[selected_prod].stock - quantites_panier[selected_prod];
+      int max_ajoutable = prodlist[selected_prod].stock - qte_actuelle;
       if (prodlist[selected_prod].stock != -1 && max_ajoutable <= 0) {
-        printf("\nVous avez deja atteint le stock maximum disponible pour ce "
-               "produit.\n");
+        printf("\nStock maximum deja atteint dans le panier.\n");
         continue;
       }
 
       int quantite = 0;
       while (1) {
+        char prompt[160];
         if (prodlist[selected_prod].stock == -1) {
-          printf("\nVous voulez en ajouter combien dans votre panier? (stock "
-                 "illimite, 0 pour annuler): ");
+          snprintf(prompt, sizeof(prompt),
+                   "\nQuantite a ajouter (stock illimite, 0 pour annuler): ");
         } else {
-          printf("\nVous voulez en ajouter combien dans votre panier? (0-%d): ",
-                 max_ajoutable);
+          snprintf(prompt, sizeof(prompt),
+                   "\nQuantite a ajouter (0-%d): ", max_ajoutable);
         }
 
-        if (scanf("%d", &quantite) != 1) {
-          flush_stdin_line();
+        if (!lireEntierStrict(prompt, &quantite, &eof_reached)) {
+          if (eof_reached) {
+            break;
+          }
           printf("\nSelection invalide, veuillez recommencer la saisie.\n");
           continue;
         }
-        flush_stdin_line();
-
         if (quantite < 0) {
           printf("\nLa quantite doit etre positive.\n");
           continue;
         }
-
         if (prodlist[selected_prod].stock != -1 && quantite > max_ajoutable) {
           printf("\nQuantite superieure au stock disponible (%d).\n",
                  max_ajoutable);
           continue;
         }
+        break;
+      }
 
+      if (eof_reached) {
         break;
       }
 
       if (quantite > 0) {
-        if (quantites_panier[selected_prod] == 0 &&
-            nb_articles_distincts >= max_items) {
+        if (!ajouterAuPanier(panier, &nb_articles_panier, max_items,
+                            &prodlist[selected_prod], quantite)) {
           printf("\nPanier plein (maximum %d articles differents).\n",
                  max_items);
         } else {
-          if (quantites_panier[selected_prod] == 0) {
-            nb_articles_distincts++;
-          }
-          quantites_panier[selected_prod] += quantite;
           printf("Ajoute: %d x %s (total dans le panier: %d)\n", quantite,
-                 prodlist[selected_prod].nom, quantites_panier[selected_prod]);
+                 prodlist[selected_prod].nom,
+                 quantiteDansPanier(panier, nb_articles_panier,
+                                    &prodlist[selected_prod]));
         }
       }
     }
   }
 
-  float total_commande = 0.0f;
-  for (int i = 0; i < prodamount; i++) {
-    if (quantites_panier[i] > 0) {
-      total_commande += quantites_panier[i] * prodlist[i].prix;
-    }
-  }
-
-  if (total_commande <= 0.0f) {
-    printf("\nCommande vide (prix total = 0). Aucune commande ajoutee et "
-           "stocks inchanges.\n");
+  float total_commande = totalPanier(panier, nb_articles_panier);
+  if (eof_reached || total_commande <= 0.0f) {
+    printf("\nCommande vide ou annulee. Stocks inchanges.\n");
   } else {
     char adresse[100];
     int priorite = 2;
@@ -572,129 +783,135 @@ void interfaceClient(Produit prodlist[], int prodamount, int max_categories,
 
     printf("\nTotal actuel de la commande: %.2f\n", total_commande);
     printf("Adresse de livraison: ");
-    if (fgets(adresse, sizeof(adresse), stdin) != NULL) {
-      adresse[strcspn(adresse, "\n")] = '\0';
-    } else {
+    if (!lireLigne(adresse, sizeof(adresse), &eof_reached) ||
+        estLigneVide(adresse)) {
       strcpy(adresse, "Non renseignee");
     }
 
-    printf("Priorite (1 = prioritaire [supplement de %.2f], 2 = standard): ",
+    printf("Priorite (1 = prioritaire [supplement de %.2f], 2 = standard):\n",
            frais_priorite);
-    while (1) {
-      if (scanf("%d", &priorite) != 1) {
-        flush_stdin_line();
-        printf("\nSelection invalide, veuillez saisir 1 ou 2: ");
+    while (!eof_reached) {
+      if (!lireEntierStrict("Selection (1-2): ", &priorite, &eof_reached)) {
+        if (eof_reached) {
+          break;
+        }
+        printf("\nPriorite invalide, veuillez saisir 1 ou 2.\n");
         continue;
       }
-      flush_stdin_line();
-
-      if (priorite != 1 && priorite != 2) {
-        printf("\nPriorite invalide, veuillez saisir 1 ou 2: ");
-        continue;
+      if (priorite == 1 || priorite == 2) {
+        break;
       }
-      break;
+      printf("\nPriorite invalide, veuillez saisir 1 ou 2.\n");
     }
 
-    if (priorite == 1) {
-      printf("Ajout de %.2f au total pour la livraison prioritaire.\n",
-             frais_priorite);
-      total_commande += frais_priorite;
-      printf("Nouveau total de la commande: %.2f\n", total_commande);
-    }
-
-    for (int i = 0; i < prodamount; i++) {
-      if (quantites_panier[i] > 0 && prodlist[i].stock != -1) {
-        prodlist[i].stock -= quantites_panier[i];
+    if (!eof_reached) {
+      if (priorite == 1) {
+        printf("Ajout de %.2f au total pour la livraison prioritaire.\n",
+               frais_priorite);
+        total_commande += frais_priorite;
+        printf("Nouveau total de la commande: %.2f\n", total_commande);
       }
-    }
 
-    FileAttenteCommande *target_queue = (priorite == 1) ? q_prio1 : q_prio2;
-    enqueue(target_queue, *next_order_id, adresse, total_commande, priorite);
-    printf("Commande #%d validee et ajoutee a la file priorite %d!\n",
-           *next_order_id, priorite);
-    (*next_order_id)++;
+      for (int i = 0; i < nb_articles_panier; i++) {
+        if (panier[i].produit != NULL && panier[i].produit->stock != -1) {
+          panier[i].produit->stock -= panier[i].quantite;
+        }
+      }
+
+      FileAttenteCommande *target_queue = (priorite == 1) ? q_prio1 : q_prio2;
+      enqueue(target_queue, *next_order_id, adresse, total_commande, priorite);
+      printf("Commande #%d validee et ajoutee a la file priorite %d!\n",
+             *next_order_id, priorite);
+      (*next_order_id)++;
+    }
   }
 
-  for (int i = 0; i < nb_categories; i++) {
-    free(categories[i]);
-  }
+  free(categories);
+  free(panier);
 }
 
-void flush_stdin_line() {
-  char ch;
-  while ((ch = getchar()) != '\n' && ch != EOF) {
-    // discard
-  }
-}
-
-int getProductAmount(char filename[]) {
+int getProductAmount(const char *filename) {
   FILE *file = fopen(filename, "r");
   if (file == NULL) {
-    printf("Echec de l'ouverture du fichier.\n");
-    exit(1);
-  }
-
-  int i = 0;
-  char line[256];
-  if (fgets(line, sizeof(line), file) == NULL) {
-    fclose(file);
     return 0;
   }
+
+  int count = 0;
+  char line[512];
   while (fgets(line, sizeof(line), file) != NULL) {
-    if (line[0] != '\n' && line[0] != '\r' && line[0] != '\0') {
-      i++;
+    trimFinLigne(line);
+    if (!estLigneVide(line)) {
+      count++;
     }
   }
   fclose(file);
-  return i;
+  return count;
 }
 
-void readFile(Produit prodlist[], int productamount, char filename[]) {
+Produit *readFile(const char *filename, int *productamount) {
+  *productamount = getProductAmount(filename);
+  if (*productamount <= 0) {
+    return NULL;
+  }
+
+  Produit *prodlist = calloc((size_t)(*productamount), sizeof(Produit));
+  if (prodlist == NULL) {
+    *productamount = 0;
+    return NULL;
+  }
+
   FILE *file = fopen(filename, "r");
   if (file == NULL) {
-    return;
+    free(prodlist);
+    *productamount = 0;
+    return NULL;
   }
-  char line[256];
-  fgets(line, sizeof(line), file); // Header
-  int j;
-  int prod_string_index;
-  for (int i = 0; i < productamount; i++) {
-    if (fgets(line, sizeof(line), file) == NULL) {
-      break;
-    }
-    j = 0;
-    prod_string_index = 0;
-    while (line[j] != ',' && line[j] != '\0') {
-      prodlist[i].categorie[prod_string_index++] = line[j++];
-    }
-    prodlist[i].categorie[prod_string_index] = '\0';
-    if (line[j] == ',')
-      j++;
 
-    prod_string_index = 0;
-    while (line[j] != ',' && line[j] != '\0') {
-      prodlist[i].nom[prod_string_index++] = line[j++];
+  char line[512];
+  int idx = 0;
+  while (idx < *productamount && fgets(line, sizeof(line), file) != NULL) {
+    trimFinLigne(line);
+    if (estLigneVide(line)) {
+      continue;
     }
-    prodlist[i].nom[prod_string_index] = '\0';
-    if (line[j] == ',')
-      j++;
 
-    char num[50] = "";
-    prod_string_index = 0;
-    while (line[j] != ',' && line[j] != '\0') {
-      num[prod_string_index++] = line[j++];
+    char *p = line;
+    char *sep1 = strchr(p, ',');
+    if (!sep1) {
+      continue;
     }
-    num[prod_string_index] = '\0';
-    prodlist[i].prix = (float)atof(num);
-    if (line[j] == ',')
-      j++;
+    size_t cat_len = (size_t)(sep1 - p);
+    if (cat_len >= sizeof(prodlist[idx].categorie)) {
+      cat_len = sizeof(prodlist[idx].categorie) - 1;
+    }
+    memcpy(prodlist[idx].categorie, p, cat_len);
+    prodlist[idx].categorie[cat_len] = '\0';
 
-    prod_string_index = 0;
-    while (line[j] != '\n' && line[j] != '\r' && line[j] != '\0') {
-      num[prod_string_index++] = line[j++];
+    p = sep1 + 1;
+    char *sep2 = strchr(p, ',');
+    if (!sep2) {
+      continue;
     }
-    num[prod_string_index] = '\0';
-    prodlist[i].stock = atoi(num);
+    size_t nom_len = (size_t)(sep2 - p);
+    if (nom_len >= sizeof(prodlist[idx].nom)) {
+      nom_len = sizeof(prodlist[idx].nom) - 1;
+    }
+    memcpy(prodlist[idx].nom, p, nom_len);
+    prodlist[idx].nom[nom_len] = '\0';
+
+    p = sep2 + 1;
+    char *sep3 = strchr(p, ',');
+    if (!sep3) {
+      continue;
+    }
+    *sep3 = '\0';
+    prodlist[idx].prix = strtof(p, NULL);
+    prodlist[idx].stock = atoi(sep3 + 1);
+
+    idx++;
   }
+
   fclose(file);
+  *productamount = idx;
+  return prodlist;
 }
